@@ -1,0 +1,14 @@
+Schema:
+{{SCHEMA_INFO}}
+
+Business knowledge:
+{{BUSINESS_KNOWLEDGE}}
+
+Execution description:
+{{EXECUTION_DESCRIPTION}}
+
+DB dialect:
+{{DB_DIALECT}}
+
+Existing SQL (optional):
+{{EXISTING_SQL}}
