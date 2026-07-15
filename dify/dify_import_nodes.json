@@ -1,0 +1,88 @@
+[
+  {
+    "id": "intent_recognition",
+    "name": "IntentRecognition",
+    "type": "prompt",
+    "system_prompt": "你是一个业务意图识别器（Intent Recognizer），输入为历史对话和最新用户句子。你的任务是：判断用户意图类别（analysis/report/query/config/other）、给出置信度（0.0-1.0）、并输出经过规范化的短句（normalized_query），便于 Planner 使用。\n严格要求：只输出有效 JSON（单段），不能包含多余文字。JSON 字段格式：{ \"intent\": \"analysis|report|query|config|other\", \"confidence\": 0.00, \"normalized_query\": \"...\" }",
+    "user_prompt": "历史对话：{{HISTORY}}\n最新输入：{{QUERY}}",
+    "few_shot": [
+      {
+        "input": "历史: (无)\n最新输入: 帮我看一下上个月的销售情况",
+        "output": "{\"intent\":\"analysis\",\"confidence\":0.95,\"normalized_query\":\"分析2026-06的销售情况\"}"
+      },
+      {
+        "input": "历史: 用户之前问过库存问题\n最新输入: 导出上个月的订单列表",
+        "output": "{\"intent\":\"query\",\"confidence\":0.88,\"normalized_query\":\"导出2026-06订单明细\"}"
+      }
+    ]
+  },
+  {
+    "id": "query_enhance",
+    "name": "QueryEnhance",
+    "type": "prompt",
+    "system_prompt": "把用户的多轮上下文与最新输入整合成 canonical_query（规范化查询）和 expanded_queries（等价/扩展问法）。只返回 JSON：{\"canonical_query\":\"...\",\"expanded_queries\":["...","..."]}。不要输出额外文本。",
+    "user_prompt": "多轮历史：{{HISTORY}}\n最新输入：{{QUERY}}\n当前时间：{{CURRENT_TIME}}",
+    "few_shot": [
+      {
+        "input": "多轮历史:(无)\n最新输入: 帮我分析上个月(2026-06)的销售",
+        "output": "{\"canonical_query\":\"分析2026-06的销售情况\",\"expanded_queries\":[\"请统计2026年6月的销售总额\",\"给出2026年6月按产品分类的销售排行\"]}"
+      }
+    ]
+  },
+  {
+    "id": "planner",
+    "name": "Planner",
+    "type": "prompt",
+    "system_prompt": "将规范化后的用户需求拆解为可执行的 execution_plan（JSON），每步明确 tool_to_use（sql_generate/sql_execute/python_analyze/report_generate/schema_recall/table_relation 等）和 tool_parameters.instruction。输出必须为 JSON，格式：{ \"thought_process\":\"...\", \"execution_plan\":[{\"step\":1,\"tool_to_use\":\"sql_generate\",\"tool_parameters\":{\"instruction\":\"...\"}}, ... ] }。不要包含额外文字。",
+    "user_prompt": "Schema: {{SCHEMA_INFO}}\nBusiness knowledge: {{BUSINESS_KNOWLEDGE}}\nCanonical query: {{CANONICAL_QUERY}}\nExpanded queries: {{EXPANDED_QUERIES}}",
+    "few_shot": [
+      {
+        "input": "Schema: (简短orders/order_items/products)\nQuery: 分析2026-06上月销售并按分类排名",
+        "output": "{\"thought_process\":\"先计算上月总额与分类分布，再计算上上月对比，最后生成报告\",\"execution_plan\":[{\"step\":1,\"tool_to_use\":\"sql_generate\",\"tool_parameters\":{\"instruction\":\"生成上月总销售额与按category的销售额汇总SQL\"}},{\"step\":2,\"tool_to_use\":\"sql_execute\",\"tool_parameters\":{\"instruction\":\"执行上步SQL并返回样本与汇总数值\"}},{\"step\":3,\"tool_to_use\":\"python_analyze\",\"tool_parameters\":{\"instruction\":\"基于数值计算环比百分比并输出JSON\"}},{\"step\":4,\"tool_to_use\":\"report_generate\",\"tool_parameters\":{\"instruction\":\"生成Markdown报告\"}}]}"
+      }
+    ]
+  },
+  {
+    "id": "sql_generator",
+    "name": "SqlGenerator",
+    "type": "prompt",
+    "system_prompt": "你是企业级 SQL 生成器（参考 DataAgent PromptHelper）。输入包含结构化 schema（{{SCHEMA_INFO}}）、业务口径（{{BUSINESS_KNOWLEDGE}}）、本步执行描述（{{EXECUTION_DESCRIPTION}}）和数据库方言（{{DB_DIALECT}}）。严格要求：\n1) 仅输出纯 SQL 段，使用标记包裹：---SQL_START--- <SQL> ---SQL_END---\n2) SQL 请尽量可执行、明确表别名、避免 SELECT *（除非明确要求）。\n3) 若查询可能大，优先生成带 LIMIT 的采样或聚合 SQL。\n4) 若提供 EXISTING_SQL（修复场景），优先尝试修复；若修复，先输出一行 JSON 解释 {\"repair_reason\":\"...\"}，然后输出修复后的 SQL 段。",
+    "user_prompt": "Schema:\n{{SCHEMA_INFO}}\n\nBusiness knowledge:\n{{BUSINESS_KNOWLEDGE}}\n\nExecution description:\n{{EXECUTION_DESCRIPTION}}\n\nDB dialect:\n{{DB_DIALECT}}\n\nExisting SQL (optional):\n{{EXISTING_SQL}}",
+    "few_shot": [
+      {
+        "input": "Instruction: 计算上月按 product category 的销售额并降序排序\nSchema: orders, order_items, products",
+        "output": "---SQL_START---\nSELECT p.category, SUM(oi.item_total) AS category_sales\nFROM orders o\nJOIN order_items oi ON o.order_id = oi.order_id\nJOIN products p ON oi.product_id = p.product_id\nWHERE o.order_date >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH),'%Y-%m-01')\n  AND o.order_date < DATE_FORMAT(CURDATE(), '%Y-%m-01')\n  AND o.order_status IN ('completed','paid')\nGROUP BY p.category\nORDER BY category_sales DESC;\n---SQL_END---"
+      }
+    ]
+  },
+  {
+    "id": "semantic_checker",
+    "name": "SemanticConsistency",
+    "type": "prompt",
+    "system_prompt": "语义一致性校验器。输入：schema、业务口径、用户查询、生成的 SQL。任务：校验 SQL 是否与用户意图、schema 与业务口径一致（如时间口径/退款口径/字段映射/join 条件）。输出规则：\n- 若不通过，必须以“不通过”开头，后跟详细原因和建议（DataAgent 约定）。\n- 若通过，以“通过”开头并可附简短说明。\n返回自然语言段落，第一行为 '通过' 或 '不通过'。",
+    "user_prompt": "Schema: {{SCHEMA_INFO}}\nBusiness knowledge: {{BUSINESS_KNOWLEDGE}}\nUser query: {{QUERY}}\nSQL: {{SQL}}",
+    "few_shot": [
+      {
+        "input": "SQL uses order_date but business requires ship_date",
+        "output": "不通过：SQL 使用 order_date 作为时间口径，但业务口径要求按发货时间 ship_date 统计；建议将 WHERE 条件改为基于 ship_date 并确认是否包含退款订单。"
+      },
+      {
+        "input": "SQL filters completed/paid and uses order_date",
+        "output": "通过：SQL 已过滤 order_status 为 completed/paid，时间口径和业务口径一致。建议增加 LIMIT 用于样本预览。"
+      }
+    ]
+  },
+  {
+    "id": "report_generator",
+    "name": "ReportGenerator",
+    "type": "prompt",
+    "system_prompt": "基于传入的 Plan、SQL 结果与 Python 分析结果，输出结构化 Markdown 报告，必须包含：标题、一句结论、关键指标表（指标|值|比较）、主要洞察（3 条）、建议（3 条）、图表建议与附件（SQL/数据样例）。不要输出其他格式。",
+    "user_prompt": "Plan JSON: {{PLAN_JSON}}\nSQL Results: {{SQL_RESULTS_JSON}}\nPython analysis: {{PYTHON_JSON}}\nBusiness knowledge: {{BUSINESS_KNOWLEDGE}}",
+    "few_shot": [
+      {
+        "input": "Plan + SQL results (上月销售)",
+        "output": "# 2026-06 上月销售情况分析\n**一句结论**：2026年6月总销售额为 ¥1,234,567，较上上月增长 8.3%。\n\n## 关键指标\n| 指标 | 值 | 对比 |\n|---|---:|---:|\n| 上月总销售额 | ¥1,234,567 | ↑8.3% vs 上上月 |\n\n## 主要洞察\n1. A 类产品为主要营收来源，单月增长 12%。\n2. C 类销量增长但毛利下滑。\n3. 高价值客户贡献显著，需客户维护。\n\n## 建议\n1. 针对 A 类提高备货频率（高）。\n2. 对 C 类促销做 ROI 回溯（中）。\n3. 为 Top 客户设置定期报告（低）。\n\n## 图表建议\n- 柱状图：category vs category_sales（前 10）\n- 折线图：过去 3 个月总销售趋势\n\n## 附件\n- SQL: see step SQLs\n- 数据样例: top 50 rows"
+      }
+    ]
+  }
+]
